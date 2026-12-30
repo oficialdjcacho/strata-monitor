@@ -60,54 +60,39 @@ STATIC = {
 }
 
 # --- CPU por nucleo (thread de muestreo) ---
-# "uso actual" = % de utilidad del procesador (_Total) via typeperf — la
-# metrica del Administrador de tareas (Win8+ usa utilidad, normalizada por
-# turbo; esta maquina 24H2 sin KB5058411 no usa tiempo). typeperf solo
-# resuelve la instancia _Total (all-instancias y (N) fallan en este host),
-# asi que la forma por nucleo la da psutil per-CPU reescalada para que su
-# media iguale la utilidad de TM (psutil per-CPU infra-reporta ~2x aqui).
+# El total (_util) usa la misma métrica que el Administrador de tareas.
+# Se conserva typeperf para mantener esa paridad, pero se cachea durante
+# 10 segundos: ya no se lanza un proceso externo en cada muestra.
 _cores = []
-_util = [None]      # ultima utilidad _Total de TM (typeperf)
+_util = [None]
+_util_at = [0.0]
 _tp_factor = [None]
 
 def _cpu_util_total():
-    r = subprocess.run(
-        ["typeperf", "\\Información del procesador(_Total)\\% de utilidad del procesador",
-         "-sc", "1", "-si", "1"], capture_output=True, timeout=8, creationflags=_NO_WIN)
-    txt = r.stdout.decode("utf-8", "replace")
-    # CSV de un contador: la ruta va en la cabecera; cada muestra es
-    # "<timestamp>","<valor>" -> el valor es el ultimo campo numerico de linea
-    vals = re.findall(r'"(-?\d+\.?\d*)"\s*$', txt, re.M)
-    v = float(vals[-1]) if vals else None
-    _util[0] = v
-    return v
-
-def _pi_cores():
-    """% de utilidad por hilo lógico vía Get-Counter \\Processor Information:
-    instancias "node,logical" (0,0..0,39 / 1,0..1,39) = la fuente exacta de TM,
-    80 hilos con los dos nodos NUMA actualizándose. OJO: el objeto y los
-    contadores son localized — pasar el comando por línea (UTF-16), no por .ps1
-    sin BOM (PS 5.1 lo lee ANSI y el objeto 'no existe')."""
-    r = subprocess.run(
-        ["powershell", "-NoProfile", "-Command",
-         "(Get-Counter '\\Información del procesador(*)\\% de utilidad del procesador' "
-         "-ErrorAction Stop).CounterSamples | ForEach-Object { "
-         "'{0}:{1}' -f $_.InstanceName, [math]::Round($_.CookedValue) }"],
-        capture_output=True, text=True, timeout=10, creationflags=_NO_WIN)
-    out = {}
-    for line in r.stdout.splitlines():
-        line = line.strip()
-        if ":" not in line or "_" in line:
-            continue
-        name, _, b = line.partition(":")
+    now = time.time()
+    if _util[0] is not None and now - _util_at[0] < 10:
+        return _util[0]
+    # Los nombres de los contadores de rendimiento están localizados.
+    # Probar inglés primero permite que funcione en la mayoría de equipos;
+    # el segundo intento mantiene compatibilidad con Windows en español.
+    paths = (
+        "\\Processor Information(_Total)\\% Processor Utility",
+        "\\Información del procesador(_Total)\\% de utilidad del procesador",
+    )
+    for path in paths:
         try:
-            node, _, logical = name.partition(",")
-            out[(int(node), int(logical))] = max(0.0, min(100.0, float(b)))
-        except ValueError:
-            pass
-    if not out:
-        return None
-    return [out[k] for k in sorted(out)]   # nodo 0 primero, después nodo 1
+            r = subprocess.run(
+                ["typeperf", path, "-sc", "1", "-si", "1"],
+                capture_output=True, timeout=8, creationflags=_NO_WIN)
+            txt = r.stdout.decode("utf-8", "replace")
+            vals = re.findall(r'"(-?\d+\.?\d*)"\s*$', txt, re.M)
+            if vals:
+                _util[0] = max(0.0, min(100.0, float(vals[-1])))
+                _util_at[0] = now
+                break
+        except Exception:
+            continue
+    return _util[0]
 
 try:
     import psutil
@@ -115,26 +100,19 @@ try:
         global _cores
         while True:
             try:
-                util = _cpu_util_total()                      # ~1.3 s
-                per = _pi_cores()                             # ~1 s
-                if not per:
-                    continue
-                m = sum(per) / len(per)
-                # El factor solo escala la FORMA de las barras (el numero de
-                # la tarjeta es _util directo). EMA lenta: las dos ventanas de
-                # medicion son consecutivas y el skew entre ellas (ráfagas del
-                # motor) no debe mover el factor bruscamente.
-                if util is not None and m > 0.05:
-                    f_raw = min(4.0, max(1.2, util / m))
-                    _tp_factor[0] = (f_raw if _tp_factor[0] is None
-                                     else 0.85 * _tp_factor[0] + 0.15 * f_raw)
-                    per = [v * _tp_factor[0] for v in per]
-                _cores = per
+                # psutil proporciona las barras por hilo sin procesos hijos.
+                per = psutil.cpu_percent(interval=1.0, percpu=True)
+                _cores = [max(0.0, min(100.0, v)) for v in per]
+                util = _cpu_util_total()
+                mean = (sum(_cores) / len(_cores)) if _cores else 0
+                if util is not None and mean > 0.05:
+                    raw = min(4.0, max(1.0, util / mean))
+                    _tp_factor[0] = (raw if _tp_factor[0] is None
+                                     else 0.85 * _tp_factor[0] + 0.15 * raw)
+                    _cores = [min(100.0, v * _tp_factor[0]) for v in _cores]
             except Exception:
                 pass
-            # Los contadores de Windows son caros (lanzan procesos externos).
-            # Actualizarlos sin pausa crea carga constante de CPU.
-            time.sleep(2)
+            time.sleep(3)
     threading.Thread(target=_sample, daemon=True).start()
 except ImportError:
     pass

@@ -204,10 +204,18 @@ START_I18N = {
 def read_lang():
     try:
         with open(TRAYLANGPATH, encoding="utf-8") as f:
-            c = json.load(f).get("lang", "es")
-        return c if c in dict(LANGS) else "es"
+            c = json.load(f).get("lang")
+        return c if c in dict(LANGS) else "en"
     except Exception:
-        return "es"
+        # Primera ejecución: respetar el idioma del sistema si está disponible.
+        # Si no forma parte de los idiomas soportados, usar inglés como idioma
+        # internacional de reserva.
+        try:
+            import locale
+            system = (locale.getlocale()[0] or "").split("_")[0].lower()
+        except Exception:
+            system = ""
+        return system if system in dict(LANGS) else "en"
 
 
 def write_lang(code):

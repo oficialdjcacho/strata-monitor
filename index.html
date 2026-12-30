@@ -653,7 +653,8 @@ function loop(now){
     cpuFrame(dt);
   }
   // 30 FPS es suficiente para este panel y reduce la carga del WebView.
-  setTimeout(()=>requestAnimationFrame(loop), 33);
+  // Cuando la ventana está oculta no necesitamos mantener un ciclo de 30 FPS.
+  setTimeout(()=>requestAnimationFrame(loop), document.hidden ? 1000 : 33);
 }
 
 /* ============ datos ============ */
@@ -978,7 +979,7 @@ loadLang();
 setInterval(syncLang,3000);
 initAll();
 addEventListener('resize',()=>{initAll(); tick()});
-tick(); setInterval(tick,2000);
+tick(); setInterval(()=>{ if(!document.hidden) tick(); },2000);
 requestAnimationFrame(loop);
 </script>
 </body>
