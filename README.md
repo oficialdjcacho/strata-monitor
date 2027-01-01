@@ -116,6 +116,14 @@ pyinstaller`.
   (dashboard works; CPU temperatures need a Linux sensor equivalent)
 - **APK:** `apk/build_apk.sh` (needs Android SDK build-tools + a JDK)
 
+## Rust version
+
+The Windows tray, the HTTP server and the dashboard window are being migrated
+to native Rust binaries (window app + unified tray/server) with full
+APK/PWA compatibility: **[strata-monitor-rust-version](https://github.com/oficialdjcacho/strata-monitor-rust-version)**.
+This repository remains the source of truth for the HTML dashboard, the APK
+and the Python reference server.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

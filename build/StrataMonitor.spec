@@ -5,6 +5,13 @@ import os
 # (no hard-coded absolute paths); works regardless of the current directory.
 _ROOT = os.path.dirname(os.path.abspath(SPECPATH))
 
+# Exe Rust del monitor (ventana nativa). Se busca en la raíz del repo y en
+# dist/; si no existe, el build NO se bloquea (el tray usa fallback pywebview).
+_rs_candidates = [os.path.join(_ROOT, 'strata-monitor-rs.exe'),
+                  os.path.join(_ROOT, 'dist', 'strata-monitor-rs.exe')]
+_rs_src = next((p for p in _rs_candidates if os.path.exists(p)), None)
+_rs_datas = [(_rs_src, '.')] if _rs_src else []
+
 a = Analysis(
     [os.path.join(_ROOT, 'monitor_app.py')],
     pathex=[],
@@ -17,7 +24,7 @@ a = Analysis(
         (os.path.join(_ROOT, 'icon-192.png'), '.'),
         (os.path.join(_ROOT, 'icon-512.png'), '.'),
         (os.path.join(_ROOT, 'apple-touch-icon.png'), '.'),
-    ],
+    ] + _rs_datas,
     hiddenimports=[
         'pystray', 'pywebview', 'pywebview.platforms.win32',
         'clr', 'clr_loader', 'pythonnet', 'bottle', 'proxy_tools',

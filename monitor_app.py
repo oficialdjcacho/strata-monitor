@@ -116,7 +116,7 @@ def run_headless():
         threading.Event().wait()     # si la bandeja falla, mantener vivo el servidor
 
 
-# ---------------- App de bandeja, proceso único (pystray + pywebview) ----------------
+# ---------------- App de bandeja, proceso único (pystray + ventana Rust/pywebview) ----------------
 def _asset(name):
     for base in (getattr(sys, "_MEIPASS", None), APPDIR):
         if base:
@@ -348,7 +348,420 @@ METRICS = [
 DEFAULT_METRICS = ["cpu_temp", "engine"]
 
 
+# ---------------- Ventana Rust (strata-monitor-rs.exe) ----------------
+RS_EXE = "strata-monitor-rs.exe"
+RS_TITLE = "Strata Monitor"
+
+# constantes Win32 (mismo patrón que _hide_from_taskbar)
+_SW_SHOW = 5
+_HWND_TOPMOST, _HWND_NOTOPMOST = -1, -2
+_SWP_NOSIZE, _SWP_NOMOVE, _SWP_NOACTIVATE = 0x1, 0x2, 0x10
+
+
+def _rs_exe_path():
+    """Ruta de la exe Rust: la de junto al app; si falta, la copia desde _MEIPASS."""
+    dst = os.path.join(APPDIR, RS_EXE)
+    if os.path.exists(dst):
+        return dst
+    mp = getattr(sys, "_MEIPASS", None)
+    if mp:
+        src = os.path.join(mp, RS_EXE)
+        if os.path.exists(src):
+            try:
+                import shutil
+                shutil.copy2(src, dst)
+                return dst
+            except Exception:
+                pass
+    return None
+
+
+def _win_pid_image(pid):
+    """Ruta completa de la imagen del proceso (best effort; '' si no se puede)."""
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.windll.kernel32
+    h = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(320)
+        size = wintypes.DWORD(320)
+        if k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+            return buf.value
+        return ""
+    finally:
+        k.CloseHandle(h)
+
+
+def _find_rust_hwnd(title=RS_TITLE, pid=None):
+    """Hwnd de la ventana con ese título. Si se da pid, solo las suyas; si no,
+    cualquier proceso excepto el actual (el tray)."""
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    callback = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+    my_pid = os.getpid()
+    hits = []
+
+    def cb(h, l):
+        n = u.GetWindowTextLengthW(h)
+        if n:
+            b = ctypes.create_unicode_buffer(n + 1)
+            u.GetWindowTextW(h, b, n + 1)
+            if b.value == title:
+                wp = wintypes.DWORD()
+                u.GetWindowThreadProcessId(h, ctypes.byref(wp))
+                if pid is not None:
+                    if wp.value == pid:
+                        hits.append(h)
+                elif wp.value != my_pid:
+                    hits.append(h)
+        return True
+
+    try:
+        u.EnumWindows(callback(cb), 0)
+    except Exception:
+        return None
+    return hits[0] if hits else None
+
+
+def _rs_show(hwnd):
+    """Muestra la ventana y la trae al frente (best effort).
+    Si está minimizada usa SW_RESTORE (9): SW_SHOW (5) no la restaura."""
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    u.IsIconic.argtypes = [wintypes.HWND]
+    u.IsIconic.restype = wintypes.BOOL
+    u.ShowWindow(hwnd, 9 if u.IsIconic(hwnd) else _SW_SHOW)
+    try:
+        u.SetForegroundWindow.argtypes = [wintypes.HWND]
+        u.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+
+
+def _rs_set_ontop(hwnd, on):
+    """Toggle WS_EX_TOPMOST vía SetWindowPos (HWND_TOPMOST / HWND_NOTOPMOST).
+    argtypes obligatorios: sin ellos ctypes pasa el hwnd/insert-after como
+    c_int de 32 bits y SetWindowPos falla silenciosamente en x64."""
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int,
+                               ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                               ctypes.c_uint]
+    u.SetWindowPos(hwnd, _HWND_TOPMOST if on else _HWND_NOTOPMOST,
+                   0, 0, 0, 0, _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE)
+
+
+def _rs_windows(title=RS_TITLE):
+    """Todas las ventanas con ese título que NO son de nuestro proceso: [(hwnd, pid)].
+    Sin filtro de pid (hueco 2: permite adoptar una instancia lanzada a mano)."""
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    callback = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+    my_pid = os.getpid()
+    hits = []
+
+    def cb(h, l):
+        n = u.GetWindowTextLengthW(h)
+        if n:
+            b = ctypes.create_unicode_buffer(n + 1)
+            u.GetWindowTextW(h, b, n + 1)
+            if b.value == title:
+                wp = wintypes.DWORD()
+                u.GetWindowThreadProcessId(h, ctypes.byref(wp))
+                if wp.value != my_pid:
+                    hits.append((h, wp.value))
+        return True
+
+    try:
+        u.EnumWindows(callback(cb), 0)
+    except Exception:
+        pass
+    return hits
+
+
+class RustProc:
+    """Gestiona strata-monitor-rs.exe: lanza on-demand, rastrea, relanza si murió,
+    mata al salir. Si el usuario lanzó la exe a mano (el Popen propio muere por el
+    mutex), ADOPTA la ventana existente en vez de relanzar."""
+
+    def __init__(self):
+        self.p = None
+        self.path = None
+        self.ontop = False
+        self.ext_pid = None     # pid de la instancia externa adoptada (no nuestra)
+        self._cfg_mtime = None  # mtime de config.json en el último arranque
+
+    def alive(self):
+        return self.p is not None and self.p.poll() is None
+
+    def ext_alive(self):
+        """La instancia externa adoptada sigue viva."""
+        if not self.ext_pid:
+            return False
+        try:
+            import psutil
+            return psutil.pid_exists(self.ext_pid)
+        except Exception:
+            return False
+
+    def _cfg_path(self):
+        return os.path.join(APPDIR, "config.json")
+
+    def _note_cfg(self):
+        try:
+            self._cfg_mtime = os.path.getmtime(self._cfg_path())
+        except Exception:
+            self._cfg_mtime = None
+
+    def _adopt(self):
+        """Hueco 2: si hay una instancia ajena viva (ventana 'Strata Monitor' cuyo
+        proceso es strata-monitor-rs.exe), adoptarla SIN relanzar. Devuelve True si
+        adoptó. Se excluye el propio tray y cualquier otra ventana con el mismo título
+        (p.ej. el configurador tkinter) comprobando imagen Y vida del proceso."""
+        try:
+            import psutil
+        except Exception:
+            psutil = None
+        for h, pid in _rs_windows():
+            if os.path.basename(_win_pid_image(pid)).lower() != RS_EXE.lower():
+                continue
+            if psutil is not None and not psutil.pid_exists(pid):
+                continue  # ventana zombi de un proceso recién muerto
+            self.ext_pid = pid
+            self.p = None
+            self._note_cfg()
+            return True
+        return False
+
+    def start(self):
+        """Lanza la exe si no está corriendo. False si no existe (→ fallback pywebview).
+        Si el mutex la mata (ya hay una instancia del usuario), adopta esa instancia."""
+        if self.alive():
+            return True
+        if self._adopt():
+            return True
+        self.path = _rs_exe_path()
+        if not self.path:
+            return False
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        try:
+            self.p = subprocess.Popen([self.path], cwd=APPDIR, creationflags=flags)
+        except Exception:
+            self.p = None
+            return False
+        self._note_cfg()
+        import time
+        time.sleep(1.0)  # da tiempo al mutex de actuar (muerte rápida = instancia ajena)
+        if self.p.poll() is not None:
+            self.p = None
+            self._adopt()
+        return True
+
+    def hwnd(self):
+        # Si lanzamos nosotros el proceso, solo vale SU ventana (nunca la de
+        # otro "Strata Monitor": app vieja con pywebview u otra instancia).
+        # Con instancia adoptada, la ventana es la de ESE pid.
+        # Sin proceso propio (tray recién arrancado), se adopta cualquier
+        # ventana con el título excepto la del propio tray.
+        if self.p is not None and self.alive():
+            return _find_rust_hwnd(pid=self.p.pid)
+        if self.ext_pid:
+            return _find_rust_hwnd(pid=self.ext_pid)
+        if self.p is not None:
+            return None  # proceso propio muerto: la adopción la hacen show()/relaunch()
+        return _find_rust_hwnd()
+
+    def show(self):
+        """'Mostrar monitor': muestra la ventana. Si el proceso propio murió por el
+        mutex (instancia manual del usuario), adopta la ventana existente."""
+        import time
+        if not self.alive() and not self.start():
+            return False
+        for _ in range(20):          # espera hasta ~5 s a que exista la ventana
+            h = self.hwnd()
+            if h:
+                _rs_show(h)
+                if self.ontop:
+                    _rs_set_ontop(h, True)
+                return True
+            time.sleep(0.25)
+        return False
+
+    def relaunch(self):
+        """Watchdog: relanza la exe solo si LA LANZAMOS NOSOTROS y murió, y no hay
+        ninguna instancia externa que adoptar."""
+        if self.p is not None and not self.alive():
+            self.p = None
+            if not self._adopt():
+                self.start()
+
+    def check_cfg(self):
+        """Hueco 4: la exe lee config.json solo al arrancar. Si el fichero cambia
+        (configurador/edición externa) y la exe corre (propia o adoptada), relanzarla.
+        Devuelve True si relanzó."""
+        try:
+            mt = os.path.getmtime(self._cfg_path())
+        except Exception:
+            return False
+        if self._cfg_mtime is None:
+            self._note_cfg()
+            return False
+        if mt == self._cfg_mtime:
+            return False
+        self._note_cfg()
+        if not (self.alive() or self.ext_alive()):
+            return False  # parada: el próximo arranque ya leerá la config nueva
+        self.kill()
+        self.ext_pid = None
+        self.start()
+        return True
+
+    def kill(self):
+        """'Salir': terminate + kill (WM_CLOSE de la exe solo OCULTA; hay que matar).
+        Mata también la instancia externa adoptada, si la hay."""
+        p, self.p = self.p, None
+        if p and p.poll() is None:
+            try:
+                p.terminate()
+                try:
+                    p.wait(timeout=3)
+                except Exception:
+                    p.kill()
+            except Exception:
+                pass
+        if self.ext_pid:
+            try:
+                import psutil
+                psutil.Process(self.ext_pid).terminate()
+                try:
+                    psutil.Process(self.ext_pid).wait(timeout=3)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            self.ext_pid = None
+
+
 def run_tray_app():
+    """Bandeja: ventana Rust nativa si existe strata-monitor-rs.exe; fallback pywebview."""
+    if _rs_exe_path():
+        _run_tray_rust()
+    else:
+        _run_tray_pywebview()
+
+
+def _run_tray_rust():
+    """Bandeja con ventana nativa egui: gestiona el proceso Rust, sin pywebview."""
+    import pystray
+    title = RS_TITLE
+    rp = RustProc()
+    state = {"ontop": False}
+    valid = {k for k, _, _ in METRICS}
+    sel = [k for k in (read_tray_metrics() or DEFAULT_METRICS) if k in valid]
+    last_vals = {}
+
+    def show_win(*_):
+        rp.show()
+
+    def toggle_ontop(*_):
+        state["ontop"] = not state["ontop"]
+        rp.ontop = state["ontop"]
+        h = rp.hwnd()
+        if h:
+            _rs_set_ontop(h, state["ontop"])
+
+    def toggle_metric(key):
+        def t(*_):
+            if key in sel:
+                sel.remove(key)
+            else:
+                sel.append(key)
+            write_tray_metrics(sel)
+        return t
+
+    def do_quit(*_):
+        rp.kill()
+        try:
+            icon.stop()
+        except Exception:
+            pass
+        os._exit(0)
+
+    def set_lang(c):
+        def _f(*_):
+            global TLANG
+            TLANG = c
+            write_lang(c)
+            try:
+                icon.menu = build_menu(dict(last_vals))
+            except Exception:
+                pass
+            # la exe Rust lee lang.json de APPDIR ella misma (recarga en caliente)
+        return _f
+
+    def build_menu(vals):
+        last_vals.clear()
+        last_vals.update(vals)
+        items = []
+        for key, _l, _fn in METRICS:
+            if key in sel and vals.get(key):
+                items.append(pystray.MenuItem(vals[key], None))
+        if items:
+            items.append(pystray.Menu.SEPARATOR)
+        # submenú "Mostrar": el Menu se pasa como action → pystray lo pinta anidado
+        items.append(pystray.MenuItem(tt("mostrar"), pystray.Menu(*[
+            pystray.MenuItem(tt("m_" + k), toggle_metric(k), checked=lambda i, k=k: k in sel)
+            for k, _l, _ in METRICS])))
+        items.append(pystray.MenuItem(tt("idioma"), pystray.Menu(*[
+            pystray.MenuItem(nm, set_lang(c), checked=lambda i, c=c: TLANG == c)
+            for c, nm in LANGS])))
+        items.append(pystray.Menu.SEPARATOR)
+        items.append(pystray.MenuItem(tt("mostrar_monitor"), show_win, default=True))
+        items.append(pystray.MenuItem(tt("siempre_encima"), toggle_ontop,
+                         checked=lambda i: state["ontop"]))
+        items.append(pystray.Menu.SEPARATOR)
+        items.append(pystray.MenuItem(tt("salir"), do_quit))
+        return pystray.Menu(*items)
+
+    icon = pystray.Icon(title, _tray_image(), title)
+    icon.menu = build_menu({})
+    icon.run_detached()
+
+    def poll():
+        import time
+        global TLANG
+        while True:
+            time.sleep(5)
+            try:
+                TLANG = read_lang()
+                rp.relaunch()            # relanza la exe Rust si murió
+                rp.check_cfg()           # hueco 4: relanza si cambió config.json
+                m = _fetch_metrics()
+                vals = {}
+                for key, _l, fn in METRICS:
+                    if key in sel:
+                        try:
+                            vals[key] = fn(m)
+                        except Exception:
+                            vals[key] = None
+                icon.menu = build_menu(vals)
+                icon.tooltip = " · ".join(vals[k] for k in sel if vals.get(k)) or title
+            except Exception:
+                pass
+
+    threading.Thread(target=poll, daemon=True).start()
+    threading.Event().wait()             # sin pywebview: el hilo principal solo mantiene vivo
+
+
+def _run_tray_pywebview():
+    """Fallback: bandeja + ventana oculta pywebview (comportamiento histórico)."""
     import webview
     import pystray
     title = "Strata Monitor"
